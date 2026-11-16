@@ -1,0 +1,422 @@
+/* The floating status pill: a black capsule that never takes focus. It shows
+   the same voice motif as the main window — thin white strokes that follow
+   the microphone — and nothing else unless there is a choice to make. */
+
+:root {
+  color-scheme: dark;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body.pill-body {
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  display: grid;
+  /* The window is tall enough for numbered choices; the capsule itself stays
+     anchored to the edge of the screen it lives on. */
+  place-items: end center;
+  padding: 10px;
+}
+
+body.pill-top #root {
+  place-items: start center;
+}
+
+.pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  max-width: 100%;
+  padding: 0 6px 0 16px;
+  border-radius: 999px;
+  background: #000;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.55),
+    0 2px 6px rgba(0, 0, 0, 0.5);
+  color: #fff;
+  animation: rise 180ms var(--ease);
+}
+
+body.pill-top .pill {
+  animation-name: drop;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+}
+
+@keyframes drop {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.97);
+  }
+}
+
+.pill--error {
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.pill__label {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill--starting .pill__label {
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.pill__muted {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill__time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.pill__divider {
+  width: 1px;
+  height: 20px;
+  margin-left: 2px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* Recording light and waveform ----------------------------------------- */
+
+.rec {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.5);
+}
+
+.rec--live {
+  border-color: #fff;
+  background: #fff;
+  animation: beat 1.4s ease-in-out infinite;
+}
+
+@keyframes beat {
+  50% {
+    box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.16);
+  }
+}
+
+.wave {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+}
+
+.wave span {
+  width: 2px;
+  min-height: 3px;
+  border-radius: 1px;
+  background: #fff;
+  transition: height 60ms linear;
+}
+
+/* Waiting on Groq ------------------------------------------------------- */
+
+.spinner {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  animation: spin 0.9s linear infinite;
+}
+
+.spinner circle {
+  stroke: rgba(255, 255, 255, 0.18);
+}
+
+.spinner path {
+  stroke: #fff;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Glyphs ----------------------------------------------------------------- */
+
+.glyph {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+  border-radius: 50%;
+  fill: none;
+  stroke: #000;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  background: #fff;
+}
+
+.glyph--wand,
+.glyph--enter {
+  background: none;
+  stroke: #fff;
+  stroke-width: 1.8;
+  padding: 1px;
+}
+
+/* Icon buttons ------------------------------------------------------------ */
+
+.pill__icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: rgba(255, 255, 255, 0.62);
+  cursor: pointer;
+  transition:
+    background 120ms var(--ease),
+    color 120ms var(--ease);
+}
+
+.pill__icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+
+.pill__icon--stop svg {
+  fill: currentColor;
+  stroke: none;
+}
+
+.pill__icon:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.pill__icon--stop {
+  color: #fff;
+}
+
+.pill__icon--stop:hover {
+  background: #fff;
+  color: #000;
+}
+
+/* Voice correction --------------------------------------------------------- */
+
+.swap {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.swap__word {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: #fff;
+  color: #000;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.swap__old {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: rgba(255, 255, 255, 0.5);
+  text-decoration: line-through;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Expanded card for choices, retries and held results ---------------------- */
+
+.pill--card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  width: 440px;
+  height: auto;
+  max-height: 218px;
+  overflow-y: auto;
+  padding: 12px 14px;
+  border-radius: 18px;
+  scrollbar-width: thin;
+}
+
+.pill--card::-webkit-scrollbar {
+  width: 6px;
+}
+
+.pill--card::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+}
+
+.pill__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pill__hint {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.58);
+  overflow-wrap: anywhere;
+}
+
+.pill__badge {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.pill__choices {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pill__choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: start;
+  padding: 5px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 9px;
+  background: none;
+  color: rgba(255, 255, 255, 0.85);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.pill__choice:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #fff;
+}
+
+.pill__choice span:last-child {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill__index {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.pill__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pill__button {
+  height: 26px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
+  background: none;
+  color: rgba(255, 255, 255, 0.85);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pill__button:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+}
+
+.pill__button--primary {
+  background: #fff;
+  border-color: #fff;
+  color: #000;
+  font-weight: 600;
+}
+
+.pill__button--primary:hover {
+  background: rgba(255, 255, 255, 0.86);
+  color: #000;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

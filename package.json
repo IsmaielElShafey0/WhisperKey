@@ -1,0 +1,73 @@
+{
+  "name": "whisperkey",
+  "version": "0.3.0",
+  "description": "WhisperKey",
+  "author": "WhisperKey",
+  "main": "./out/main/index.js",
+  "license": "MIT",
+  "scripts": {
+    "icons": "node scripts/make-icons.mjs",
+    "dev": "npm run icons && electron-vite dev",
+    "build": "npm run icons && electron-vite build",
+    "preview": "electron-vite preview",
+    "package": "npm run build && electron-builder --win --dir",
+    "dist": "npm run build && electron-builder --win",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "node scripts/test.mjs"
+  },
+  "dependencies": {
+    "koffi": "^2.10.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.17",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.3.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^2.3.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11"
+  },
+  "build": {
+    "appId": "app.whisperkey",
+    "productName": "WhisperKey",
+    "copyright": "Copyright © 2026 WhisperKey",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "resources/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "**/node_modules/koffi/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "WhisperKey"
+    },
+    "extraResources": [
+      {
+        "from": "resources/uia.ps1",
+        "to": "uia.ps1"
+      }
+    ]
+  }
+}

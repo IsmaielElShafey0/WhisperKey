@@ -1,0 +1,13 @@
+node_modules/
+out/
+release/
+resources/tray*.png
+resources/app.png
+build/icon.ico
+*.tsbuildinfo
+.env
+.backups/
+.test-out/
+
+# Local tool state
+.remember/
