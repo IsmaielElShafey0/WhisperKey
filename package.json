@@ -4,7 +4,7 @@
   "description": "WhisperKey",
   "author": "WhisperKey",
   "main": "./out/main/index.js",
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "scripts": {
     "icons": "node scripts/make-icons.mjs",
     "dev": "npm run icons && electron-vite dev",

@@ -144,3 +144,7 @@ The source before each redesign is archived under `.backups/`, which is excluded
 - `src/renderer/`: the main window (Home, History, Dictionary, Settings, first-run setup) and the floating pill.
 
 Windows x64 only. Elevated apps and exclusive fullscreen apps may block input or overlays.
+
+## License
+
+Free for personal and other non-commercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You may not sell it or use it for any commercial purpose.
