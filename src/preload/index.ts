@@ -4,6 +4,7 @@ import type {
   AudioPayload,
   CaptureCommand,
   HotkeyStatus,
+  ModelAvailability,
   Settings,
   TranscriptEntry,
   UsageStats
@@ -15,12 +16,27 @@ const subscribe = <T>(channel: string, handler: (value: T) => void): (() => void
     ipcRenderer.removeListener(channel, listener)
   }
 }
+export interface SpeechReply {
+  audio?: ArrayBuffer
+  mimeType?: string
+  error?: string
+  hint?: string
+  /** A newer request or Stop ended this one. */
+  stopped?: boolean
+}
 export interface WhisperKeyApi {
   getSettings(): Promise<Settings>
   getWarning(): Promise<string>
   setSettings(patch: Partial<Settings>): Promise<{ settings: Settings; error: string | null }>
   /** Check a key with Groq without spending audio quota. Omit it to check the saved key. */
-  testKey(key?: string): Promise<{ ok: boolean; message: string }>
+  testKey(key?: string): Promise<{ ok: boolean; message: string; models?: string[] }>
+  /** Which models the saved key can use, as Groq last listed them. */
+  getModels(): Promise<ModelAvailability>
+  /** Ask Groq again. Free: no audio or token quota is spent. */
+  refreshModels(): Promise<ModelAvailability>
+  /** One part of at most 200 characters, read aloud by Groq, as WAV audio. */
+  speak(text: string): Promise<SpeechReply>
+  stopSpeaking(): void
   getState(): Promise<AppState>
   getHotkeyStatus(): Promise<HotkeyStatus>
   suspendHotkeys(value: boolean): void
@@ -54,6 +70,7 @@ export interface WhisperKeyApi {
   show(): void
   openExternal(url: string): void
   onSettings(handler: (s: Settings) => void): () => void
+  onModels(handler: (m: ModelAvailability) => void): () => void
   onState(handler: (s: AppState) => void): () => void
   onHotkeyStatus(handler: (s: HotkeyStatus) => void): () => void
   onHistory(handler: (h: TranscriptEntry[]) => void): () => void
@@ -70,6 +87,10 @@ const api: WhisperKeyApi = {
   getWarning: () => ipcRenderer.invoke('settings:warning'),
   setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
   testKey: (key) => ipcRenderer.invoke('key:test', key),
+  getModels: () => ipcRenderer.invoke('models:get'),
+  refreshModels: () => ipcRenderer.invoke('models:refresh'),
+  speak: (text) => ipcRenderer.invoke('speech:speak', text),
+  stopSpeaking: () => ipcRenderer.send('speech:stop'),
   getState: () => ipcRenderer.invoke('state:get'),
   getHotkeyStatus: () => ipcRenderer.invoke('hotkeys:get'),
   suspendHotkeys: (value) => ipcRenderer.send('hotkeys:suspend', value),
@@ -101,6 +122,7 @@ const api: WhisperKeyApi = {
   show: () => ipcRenderer.send('window:show'),
   openExternal: (url) => ipcRenderer.send('external:open', url),
   onSettings: (h) => subscribe('settings:changed', h),
+  onModels: (h) => subscribe('models:changed', h),
   onState: (h) => subscribe('state:changed', h),
   onHotkeyStatus: (h) => subscribe('hotkeys:changed', h),
   onHistory: (h) => subscribe('history:changed', h),

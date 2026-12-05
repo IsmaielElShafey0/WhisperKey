@@ -19,16 +19,21 @@ import { foregroundWindow, foregroundBounds, user32 } from './win32'
 import { acceleratorKeys, allKeysDown } from './accelerator'
 import { pasteIntoTarget, pasteIntoWindow } from './injector'
 import { readTarget, selectTarget, findTargetCandidates, shutdownBridge } from './uia'
-import { checkApiKey, transcribe } from '../core/transcribe'
+import { checkApiKey, transcribe, type KeyCheck } from '../core/transcribe'
 import { polish } from '../core/polish'
+import { speak, SpeechError, SPEECH_LIMIT } from '../core/speech'
+import { languageLabel } from '../core/models'
+import { QUICK_LANGUAGES, spokenPatch, spokenValue } from '../core/settings'
 import { formatHistory } from '../core/export'
 import { stopOnRelease } from '../core/gesture'
 import {
   INITIAL_STATE,
+  UNKNOWN_MODELS,
   type AppState,
   type AudioPayload,
   type CaptureCommand,
   type HotkeyStatus,
+  type ModelAvailability,
   type Settings,
   type TranscriptEntry
 } from '../core/types'
@@ -62,6 +67,12 @@ let suspended = false
 let paused = false
 let activeArea: Electron.Rectangle | null = null
 let lastExport = ''
+/** Which models the saved key can use, as Groq last listed them. */
+let availability: ModelAvailability = UNKNOWN_MODELS
+let availabilityFor = ''
+let modelCheck: Promise<ModelAvailability> | null = null
+/** The reading in progress, so Stop and a new reading can end it. */
+let speaking: AbortController | null = null
 /** The main window's page has mounted and listens for navigation. */
 let mainListening = false
 /** A page the tray asked for before the main window was listening. */
@@ -180,6 +191,7 @@ function showMain(page?: string): void {
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
+  void refreshModels()
   // A page still starting up has not subscribed yet; it asks for this when it has.
   if (page && mainListening) send(mainWindow, 'navigate', page)
   else if (page) pendingPage = page
@@ -305,6 +317,12 @@ function shortcut(kind: 'dictate' | 'correct'): void {
   watch(kind === 'correct' ? store.settings.correctionHotkey : store.settings.hotkey, started)
 }
 const LIVE = ['starting', 'recording', 'stopping', 'transcribing', 'waiting', 'choosing']
+/** The only pages the app will open in the browser. */
+const EXTERNAL = [
+  'https://console.groq.com/keys',
+  'https://console.groq.com/playground',
+  'https://console.groq.com/settings/limits'
+]
 function bindAuxiliary(state: AppState): void {
   for (const key of auxiliary) globalShortcut.unregister(key)
   auxiliary.clear()
@@ -404,6 +422,23 @@ function trayIcon(): Electron.NativeImage | null {
   if (phase === 'starting' || phase === 'recording') return icons.recording ?? icons.idle
   return icons.idle
 }
+/** The language choices, one click from the tray. A recording in progress keeps its language. */
+function languageMenu(): Electron.MenuItemConstructorOptions[] {
+  const current = spokenValue(store.settings)
+  const busy = ['starting', 'recording', 'stopping', 'transcribing'].includes(
+    engine?.state.phase ?? 'idle'
+  )
+  const items: Electron.MenuItemConstructorOptions[] = QUICK_LANGUAGES.map((option) => ({
+    label: option.name,
+    type: 'radio',
+    checked: current === option.value,
+    enabled: !busy,
+    click: () => void saveSettings(spokenPatch(option.value))
+  }))
+  if (!QUICK_LANGUAGES.some((option) => option.value === current))
+    items.push({ label: languageLabel(current), type: 'radio', checked: true, enabled: !busy })
+  return items
+}
 function refreshTray(): void {
   if (!tray || !store) return
   const state = engine?.state ?? INITIAL_STATE
@@ -419,6 +454,7 @@ function refreshTray(): void {
       { label: 'History', click: () => showMain('history') },
       { label: 'Settings', click: () => showMain('settings') },
       { type: 'separator' },
+      { label: 'I speak', submenu: languageMenu() },
       {
         label: 'Copy last transcript',
         enabled: store.history.length > 0,
@@ -461,6 +497,75 @@ function refreshTray(): void {
     ])
   )
 }
+/** Record what a key check found, when it was the saved key that was checked. */
+function noteModels(key: string, result: KeyCheck): void {
+  if (!key || key !== store.settings.apiKey) return
+  availabilityFor = key
+  availability = result.ok
+    ? { ids: result.models ?? null, checkedAt: Date.now() }
+    : { ids: null, checkedAt: Date.now(), error: result.message }
+  broadcast('models:changed', availability)
+}
+/**
+ * Ask Groq which models the saved key can use. Free: it spends no audio or
+ * token quota. One request at a time, and at most one every ten minutes unless forced.
+ */
+function refreshModels(force = false): Promise<ModelAvailability> {
+  const key = store.settings.apiKey
+  if (!key) {
+    availability = UNKNOWN_MODELS
+    availabilityFor = ''
+    broadcast('models:changed', availability)
+    return Promise.resolve(availability)
+  }
+  // Opening the window asks again only when the last answer is old or missing,
+  // so a start without a connection heals itself the next time someone looks.
+  const fresh = availabilityFor === key && Date.now() - availability.checkedAt < 600000
+  if (!force && fresh && availability.ids) return Promise.resolve(availability)
+  if (modelCheck) return modelCheck
+  modelCheck = checkApiKey(key, { signal: AbortSignal.timeout(10000) })
+    .then((result) => {
+      noteModels(key, result)
+      return availability
+    })
+    .catch(() => availability)
+    .finally(() => {
+      modelCheck = null
+    })
+  return modelCheck
+}
+/** Apply a settings change from any surface: the window or the tray. */
+function saveSettings(patch: Partial<Settings>): { settings: Settings; error: string | null } {
+  const previous = store.settings
+  try {
+    if (['starting', 'recording', 'stopping', 'transcribing'].includes(engine.state.phase))
+      throw new Error('Finish or cancel the current recording before changing settings.')
+    const next = store.update(patch)
+    if (patch.launchAtLogin !== undefined)
+      app.setLoginItemSettings({ openAtLogin: next.launchAtLogin, args: ['--hidden'] })
+    applyHotkeys()
+    if (
+      (patch.hotkey !== undefined && !status.dictation) ||
+      (patch.correctionHotkey !== undefined && !status.correction) ||
+      (patch.voiceCorrection === true && !status.correction)
+    ) {
+      store.update(previous)
+      applyHotkeys()
+      throw new Error('That shortcut is unavailable. The previous shortcut was restored.')
+    }
+    if (!next.voiceCorrection && engine.state.purpose.startsWith('correction')) engine.cancel()
+    if (next.apiKey !== previous.apiKey) void refreshModels(true)
+    broadcast('settings:changed', store.settings)
+    broadcast('history:changed', store.history)
+    refreshTray()
+    return { settings: store.settings, error: null }
+  } catch (e) {
+    return {
+      settings: store.settings,
+      error: e instanceof Error ? e.message : 'Could not save settings.'
+    }
+  }
+}
 function recordHistory(entry: TranscriptEntry): void {
   try {
     broadcast('stats:changed', store.recordUsage(entry))
@@ -471,40 +576,42 @@ function recordHistory(entry: TranscriptEntry): void {
 function ipc(): void {
   ipcMain.handle('settings:get', () => store.settings)
   ipcMain.handle('settings:warning', () => store.warning)
-  ipcMain.handle('settings:set', (_e, patch: Partial<Settings>) => {
-    const previous = store.settings
+  ipcMain.handle('settings:set', (_e, patch: Partial<Settings>) => saveSettings(patch))
+  ipcMain.handle('key:test', async (_e, key?: string) => {
+    const value = (typeof key === 'string' ? key : store.settings.apiKey).trim()
+    const result = await checkApiKey(value, { signal: AbortSignal.timeout(10000) })
+    noteModels(value, result)
+    return result
+  })
+  ipcMain.handle('models:get', () => availability)
+  ipcMain.handle('models:refresh', () => refreshModels(true))
+  // Read one short part aloud. Only the main window may ask, and a new request
+  // or Stop ends the one before it.
+  ipcMain.handle('speech:speak', async (e, text: unknown) => {
+    if (e.sender.id !== mainWindow?.webContents.id) return { error: 'Not available here.' }
+    if (typeof text !== 'string' || !text.trim() || Array.from(text.trim()).length > SPEECH_LIMIT)
+      return { error: 'There is nothing to read.' }
+    speaking?.abort()
+    const controller = new AbortController()
+    speaking = controller
     try {
-      if (['starting', 'recording', 'stopping', 'transcribing'].includes(engine.state.phase))
-        throw new Error('Finish or cancel the current recording before changing settings.')
-      const next = store.update(patch)
-      if (patch.launchAtLogin !== undefined)
-        app.setLoginItemSettings({ openAtLogin: next.launchAtLogin, args: ['--hidden'] })
-      applyHotkeys()
-      if (
-        (patch.hotkey !== undefined && !status.dictation) ||
-        (patch.correctionHotkey !== undefined && !status.correction) ||
-        (patch.voiceCorrection === true && !status.correction)
-      ) {
-        store.update(previous)
-        applyHotkeys()
-        throw new Error('That shortcut is unavailable. The previous shortcut was restored.')
-      }
-      if (!next.voiceCorrection && engine.state.purpose.startsWith('correction')) engine.cancel()
-      broadcast('settings:changed', store.settings)
-      broadcast('history:changed', store.history)
-      return { settings: store.settings, error: null }
-    } catch (e) {
-      return {
-        settings: store.settings,
-        error: e instanceof Error ? e.message : 'Could not save settings.'
-      }
+      const result = await speak(text, {
+        apiKey: store.settings.apiKey,
+        voiceArabic: store.settings.voiceArabic,
+        voiceEnglish: store.settings.voiceEnglish,
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)])
+      })
+      return { audio: result.bytes.slice().buffer, mimeType: result.mimeType }
+    } catch (error) {
+      if (controller.signal.aborted) return { stopped: true }
+      return error instanceof SpeechError
+        ? { error: error.message, hint: error.hint }
+        : { error: 'Reading aloud failed.', hint: 'Try again in a moment.' }
+    } finally {
+      if (speaking === controller) speaking = null
     }
   })
-  ipcMain.handle('key:test', async (_e, key?: string) =>
-    checkApiKey(typeof key === 'string' ? key : store.settings.apiKey, {
-      signal: AbortSignal.timeout(10000)
-    })
-  )
+  ipcMain.on('speech:stop', () => speaking?.abort())
   ipcMain.handle('hotkeys:get', () => status)
   ipcMain.on('hotkeys:suspend', (_e, value: boolean) => {
     suspended = !!value
@@ -624,7 +731,7 @@ function ipc(): void {
   ipcMain.on('window:close', () => mainWindow?.hide())
   ipcMain.on('window:show', () => showMain())
   ipcMain.on('external:open', (_e, url: string) => {
-    if (url === 'https://console.groq.com/keys') void shell.openExternal(url)
+    if (EXTERNAL.includes(url)) void shell.openExternal(url)
   })
 }
 function loadIcons(): void {
@@ -656,6 +763,7 @@ else {
       pasteInto: pasteIntoWindow,
       transcribe,
       polish,
+      available: () => (availabilityFor === store.settings.apiKey ? availability.ids : null),
       copy: (text) => clipboard.writeText(text),
       history: recordHistory,
       state: updateState,
@@ -690,6 +798,7 @@ else {
     tray = new Tray(icons.idle ?? nativeImage.createEmpty())
     tray.on('click', () => showMain())
     applyHotkeys()
+    void refreshModels()
     app.setLoginItemSettings({ openAtLogin: store.settings.launchAtLogin, args: ['--hidden'] })
     const onDisplayChange = (): void => {
       activeArea = null
@@ -705,6 +814,7 @@ else {
   app.on('before-quit', () => {
     quitting = true
     engine?.shutdown()
+    speaking?.abort()
     stopWatching()
     shutdownBridge()
     if (hideTimer) clearTimeout(hideTimer)

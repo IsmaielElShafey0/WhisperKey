@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import type { TranscriptEntry } from '@core/types'
-import { clock, highlight, languageName, outcomeLabel, relativeTime } from '../format'
+import { clock, highlight, languageName, modelName, outcomeLabel, relativeTime } from '../format'
 import Icon, { type IconName } from './Icon'
+import SpeakButton from './SpeakButton'
 
 function outcomeIcon(outcome: string): IconName {
   if (/paste|insert/i.test(outcome)) return 'check'
@@ -56,6 +57,9 @@ export default function EntryRow({
           {outcome}
         </span>
         {language && <span>{language}</span>}
+        {open && entry.model && !entry.purpose?.startsWith('correction') && (
+          <span title="The speech model that transcribed this">{modelName(entry.model)}</span>
+        )}
         {entry.raw && (
           <button
             type="button"
@@ -74,6 +78,7 @@ export default function EntryRow({
         </p>
       )}
       <div className="entry__actions">
+        <SpeakButton id={'entry-' + entry.id} text={entry.text} />
         <button
           type="button"
           className="button button--small button--icon button--quiet"

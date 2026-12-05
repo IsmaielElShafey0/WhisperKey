@@ -1,6 +1,7 @@
 export type Language = string
 export type RecordingMode = 'hold' | 'toggle' | 'both'
 export type PillPosition = 'bottom' | 'top'
+export type NumeralStyle = 'keep' | 'western' | 'arabic'
 export interface DictionaryRule {
   from: string
   to: string
@@ -10,6 +11,12 @@ export interface Settings {
   model: string
   language: Language
   languagePreset: 'auto' | 'ar' | 'en' | 'mixed'
+  /** Which Arabic the person speaks; primes Whisper to keep it as spoken. See core/arabic. */
+  arabicDialect: string
+  /** Write ، ؛ ؟ after Arabic words instead of the Latin marks Whisper often returns. */
+  arabicPunctuation: boolean
+  /** Digits in Arabic text: as transcribed, always 123, or always ١٢٣. */
+  arabicNumerals: NumeralStyle
   /** Use Whisper's translation endpoint: speak any language, get English. */
   translate: boolean
   hotkey: string
@@ -39,6 +46,9 @@ export interface Settings {
   soundFeedback: boolean
   soundVolume: number
   microphoneId: string
+  /** Read-aloud voices, one per Groq voice model. */
+  voiceArabic: string
+  voiceEnglish: string
   pillPosition: PillPosition
   historyEnabled: boolean
   historyRetentionDays: number
@@ -50,6 +60,9 @@ export const DEFAULT_SETTINGS: Settings = {
   model: 'whisper-large-v3',
   language: 'auto',
   languagePreset: 'auto',
+  arabicDialect: 'auto',
+  arabicPunctuation: true,
+  arabicNumerals: 'keep',
   translate: false,
   hotkey: 'Control+Shift+Space',
   holdToTalk: true,
@@ -64,7 +77,7 @@ export const DEFAULT_SETTINGS: Settings = {
   formattingCommands: false,
   removeFillers: true,
   aiCleanup: false,
-  aiModel: 'llama-3.3-70b-versatile',
+  aiModel: 'openai/gpt-oss-120b',
   aiInstructions: '',
   appendSpace: true,
   skipSilence: true,
@@ -74,6 +87,8 @@ export const DEFAULT_SETTINGS: Settings = {
   soundFeedback: true,
   soundVolume: 0.7,
   microphoneId: '',
+  voiceArabic: 'noura',
+  voiceEnglish: 'hannah',
   pillPosition: 'bottom',
   historyEnabled: true,
   historyRetentionDays: 0,
@@ -165,6 +180,14 @@ export interface TranscriptEntry {
   raw?: string
   purpose?: Purpose
 }
+/** Which models the saved key can use, as Groq last reported. */
+export interface ModelAvailability {
+  /** Model ids on the key, or null when Groq has not been asked yet or could not be reached. */
+  ids: string[] | null
+  checkedAt: number
+  error?: string
+}
+export const UNKNOWN_MODELS: ModelAvailability = { ids: null, checkedAt: 0 }
 /** Running totals. Counts only, never content. */
 export interface UsageStats {
   words: number

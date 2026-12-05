@@ -1,4 +1,4 @@
-import { languageLabel } from '@core/models'
+import { languageLabel, modelLabel } from '@core/models'
 import { editDistance, normalize, tokenize } from '@core/match'
 import type { TranscriptEntry, UsageStats } from '@core/types'
 
@@ -104,7 +104,9 @@ export function languageName(code?: string): string {
 
 export function modelName(model?: string): string {
   if (!model) return ''
-  return model.endsWith('turbo') ? 'Turbo' : 'Large v3'
+  if (model === 'whisper-large-v3-turbo') return 'Turbo'
+  if (model === 'whisper-large-v3') return 'Large v3'
+  return modelLabel(model)
 }
 
 type Range = [number, number]

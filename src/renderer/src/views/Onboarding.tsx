@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { MicrophoneMeter } from '@core/recorder'
 import type { AppState, HotkeyStatus, Settings } from '@core/types'
+import { ARABIC_DIALECTS } from '@core/arabic'
+import { QUICK_LANGUAGES, speaksArabic, spokenPatch, spokenValue } from '@core/settings'
 import Icon, { Mark } from '../components/Icon'
 import Keys from '../components/Keys'
 
@@ -12,7 +14,7 @@ interface OnboardingProps {
 }
 
 const GROQ_KEYS_URL = 'https://console.groq.com/keys'
-type Step = 0 | 1 | 2
+type Step = 0 | 1 | 2 | 3
 
 function Bars({ level }: { level: number }): JSX.Element {
   const lit = Math.round(Math.min(1, level * 1.4) * 24)
@@ -26,8 +28,9 @@ function Bars({ level }: { level: number }): JSX.Element {
 }
 
 /**
- * First run: connect Groq, hear the microphone, then dictate once into a box
- * right here — the same shortcut that works in every other app.
+ * First run: connect Groq, say which language you speak, hear the microphone,
+ * then dictate once into a box right here, with the same shortcut that works
+ * in every other app.
  */
 export default function Onboarding({
   settings,
@@ -69,7 +72,7 @@ export default function Onboarding({
   // Listen to the microphone while its step is open and on screen, for a minute
   // at most. Closing the window only hides it, so hiding stops the meter too.
   useEffect(() => {
-    if (step !== 1 || !listening) return
+    if (step !== 2 || !listening) return
     let stopped = false
     const recorder = new MicrophoneMeter(settings.microphoneId, (message) => setMicError(message))
     mic.current = recorder
@@ -111,10 +114,11 @@ export default function Onboarding({
   }, [step, settings.microphoneId, listening])
 
   useEffect(() => {
-    if (step === 2) box.current?.focus()
+    if (step === 3) box.current?.focus()
   }, [step])
 
-  const tried = step === 2 && practice.trim().length > 0
+  const tried = step === 3 && practice.trim().length > 0
+  const spoken = spokenValue(settings)
   const finish = (): void => void onSave({ onboarded: true })
   const status = (index: Step): string =>
     index < step ? 'step step--done' : index === step ? 'step step--active' : 'step step--pending'
@@ -129,7 +133,7 @@ export default function Onboarding({
           <h1 className="welcome__title">Talk instead of typing, in any app.</h1>
           <p className="welcome__lede">
             Hold a shortcut, say what you want to write, and let go. WhisperKey types it where your
-            cursor is. Three steps and you are set up.
+            cursor is. Four short steps and you are set up.
           </p>
         </div>
 
@@ -198,8 +202,69 @@ export default function Onboarding({
               <span className="step__number">{step > 1 ? <Icon name="check" /> : 2}</span>
             </div>
             <div className="step__body">
+              <h2 className="step__title">Choose your language</h2>
+              {step === 1 ? (
+                <>
+                  <p className="step__text">
+                    Telling WhisperKey what you speak is faster and more accurate than letting it
+                    guess, above all for short sentences.
+                  </p>
+                  <div className="choices choices--grid" role="group" aria-label="Language you speak">
+                    {QUICK_LANGUAGES.map((option) => (
+                      <button
+                        type="button"
+                        key={option.value}
+                        className="choice choice--pick"
+                        aria-pressed={spoken === option.value}
+                        onClick={() => void onSave(spokenPatch(option.value))}
+                      >
+                        <strong>{option.label}</strong>
+                        <span>{option.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {speaksArabic(settings) && (
+                    <label className="step__field">
+                      <span className="step__text">
+                        Which Arabic? WhisperKey then writes your dialect as you say it.
+                      </span>
+                      <select
+                        className="input"
+                        aria-label="Arabic dialect"
+                        value={settings.arabicDialect}
+                        onChange={(event) => void onSave({ arabicDialect: event.target.value })}
+                      >
+                        {ARABIC_DIALECTS.map((dialect) => (
+                          <option key={dialect.id} value={dialect.id}>
+                            {dialect.native ? `${dialect.label} · ${dialect.native}` : dialect.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <div className="actions">
+                    <button type="button" className="button button--primary" onClick={() => setStep(2)}>
+                      Continue
+                    </button>
+                  </div>
+                </>
+              ) : (
+                step > 1 && (
+                  <p className="step__text">
+                    {QUICK_LANGUAGES.find((option) => option.value === spoken)?.name ?? 'Chosen'}.
+                  </p>
+                )
+              )}
+            </div>
+          </li>
+
+          <li className={status(2)}>
+            <div className="step__marker">
+              <span className="step__number">{step > 2 ? <Icon name="check" /> : 3}</span>
+            </div>
+            <div className="step__body">
               <h2 className="step__title">Check your microphone</h2>
-              {step === 1 && (
+              {step === 2 && (
                 <>
                   <p className="step__text">Say a few words. The bars should move as you speak.</p>
                   <select
@@ -228,7 +293,7 @@ export default function Onboarding({
                     <button
                       type="button"
                       className={heard ? 'button button--primary' : 'button'}
-                      onClick={() => setStep(2)}
+                      onClick={() => setStep(3)}
                     >
                       {heard ? 'It hears me' : 'Continue'}
                     </button>
@@ -248,13 +313,13 @@ export default function Onboarding({
             </div>
           </li>
 
-          <li className={status(2)}>
+          <li className={status(3)}>
             <div className="step__marker">
-              <span className="step__number">3</span>
+              <span className="step__number">4</span>
             </div>
             <div className="step__body">
               <h2 className="step__title">Try it here</h2>
-              {step === 2 && (
+              {step === 3 && (
                 <>
                   <p className="step__text">
                     With the cursor in the box, hold <Keys combo={settings.hotkey} small /> and say a

@@ -47,12 +47,21 @@ export class TranscribeError extends Error {
   readonly hint: string
   /** How long the provider asked us to wait before trying again, if it said. */
   readonly retryAfterMs?: number
-  constructor(message: string, status: number, hint: string, retryAfterMs?: number) {
+  /** The key cannot use this model: retired, renamed or not on the account. Another model may work. */
+  readonly modelUnavailable: boolean
+  constructor(
+    message: string,
+    status: number,
+    hint: string,
+    retryAfterMs?: number,
+    modelUnavailable = false
+  ) {
     super(message)
     this.name = 'TranscribeError'
     this.status = status
     this.hint = hint
     this.retryAfterMs = retryAfterMs
+    this.modelUnavailable = modelUnavailable
   }
   /** Worth one automatic retry: a dropped connection, a server fault or a short rate limit. */
   get transient(): boolean {
@@ -108,13 +117,44 @@ export function retryAfter(header: string | null): number | undefined {
   return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined
 }
 
-export function describeFailure(status: number, body: string): { message: string; hint: string } {
+export interface Failure {
+  message: string
+  hint: string
+  /** The model itself is the problem, so a different one is worth trying. */
+  model?: boolean
+}
+
+const MODEL_GONE =
+  /model.{0,80}(does not exist|not found|decommissioned|no longer (supported|available)|deprecated|do not have access|not available)/is
+
+export function describeFailure(status: number, body: string): Failure {
   let detail = body.slice(0, 400)
+  let code = ''
   try {
     const parsed = JSON.parse(body)
     detail = parsed?.error?.message ?? detail
+    code = typeof parsed?.error?.code === 'string' ? parsed.error.code : ''
   } catch {
     /* not JSON, keep the raw body */
+  }
+
+  if (/terms/i.test(code) || /requires terms acceptance|accept the terms/i.test(detail)) {
+    return {
+      message: 'Groq needs this model’s terms accepted first.',
+      hint: 'Open the model once in the Groq console playground and accept its terms, then try again.'
+    }
+  }
+  if (
+    status !== 401 &&
+    status !== 429 &&
+    status < 500 &&
+    (/^model_(not_found|decommissioned|not_active|deactivated)/.test(code) || MODEL_GONE.test(detail))
+  ) {
+    return {
+      message: 'That model is not available on your Groq key.',
+      hint: 'Choose another model in Settings.',
+      model: true
+    }
   }
 
   if (status === 401) {
@@ -131,8 +171,9 @@ export function describeFailure(status: number, body: string): { message: string
   }
   if (status === 404) {
     return {
-      message: 'That model is not available on Groq.',
-      hint: 'Choose another model in Settings.'
+      message: 'That model is not available on your Groq key.',
+      hint: 'Choose another model in Settings.',
+      model: true
     }
   }
   if (status === 429) {
@@ -234,12 +275,13 @@ export async function transcribe(
   }
 
   if (!response.ok) {
-    const { message, hint } = describeFailure(response.status, await response.text())
+    const failure = describeFailure(response.status, await response.text())
     throw new TranscribeError(
-      message,
+      failure.message,
       response.status,
-      hint,
-      retryAfter(response.headers.get('retry-after'))
+      failure.hint,
+      retryAfter(response.headers.get('retry-after')),
+      !!failure.model
     )
   }
 
@@ -269,11 +311,22 @@ export async function transcribe(
   }
 }
 
-/** Ask Groq whether a key works, without spending any audio quota. */
+export interface KeyCheck {
+  ok: boolean
+  message: string
+  /** Every model id the key can use, when Groq answered. */
+  models?: string[]
+}
+
+/**
+ * Ask Groq whether a key works and which models it can use, without spending
+ * any audio quota. The list is what the model pickers trust: a model missing
+ * from it is not shown as available, whatever this build expected.
+ */
 export async function checkApiKey(
   apiKey: string,
   options: { baseUrl?: string; signal?: AbortSignal } = {}
-): Promise<{ ok: boolean; message: string }> {
+): Promise<KeyCheck> {
   const key = apiKey.trim()
   if (!key) return { ok: false, message: 'Paste your Groq API key first.' }
   const baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '')
@@ -286,7 +339,19 @@ export async function checkApiKey(
   } catch {
     return { ok: false, message: 'Could not reach Groq. Check your internet connection.' }
   }
-  if (response.ok) return { ok: true, message: 'Connected to Groq.' }
+  if (response.ok) {
+    let models: string[] | undefined
+    try {
+      const payload = (await response.json()) as { data?: Array<{ id?: unknown; active?: unknown }> }
+      if (Array.isArray(payload.data))
+        models = payload.data
+          .filter((m) => typeof m?.id === 'string' && m.active !== false)
+          .map((m) => m.id as string)
+    } catch {
+      /* a key that answers 200 works; the list is a bonus */
+    }
+    return { ok: true, message: 'Connected to Groq.', models }
+  }
   const { message, hint } = describeFailure(response.status, await response.text())
   return { ok: false, message: `${message} ${hint}` }
 }

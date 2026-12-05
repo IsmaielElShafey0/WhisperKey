@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { DictionaryRule, Settings } from '@core/types'
 import { vocabularyFit, vocabularyTerms } from '@core/context'
+import { arabicPrimer } from '@core/arabic'
 import Icon from '../components/Icon'
 import { useToast } from '../components/Toast'
 
@@ -16,7 +17,6 @@ function splitTerms(prompt: string): string[] {
     .filter(Boolean)
 }
 
-const MIXED_HINT = 'العربية والإنجليزية. Arabic and English.'
 const blank = (): DictionaryRule => ({ from: '', to: '' })
 
 export default function DictionaryView({ settings, onSave }: DictionaryViewProps): JSX.Element {
@@ -32,9 +32,16 @@ export default function DictionaryView({ settings, onSave }: DictionaryViewProps
 
   // What actually reaches Whisper: a prompt of about 220 bytes per recording.
   const allTerms = vocabularyTerms(settings)
+  // The Arabic dialect sentence shares the same budget, exactly as the engine sends it.
   const { prompt, kept: fitting } = vocabularyFit(
     settings,
-    settings.languagePreset === 'mixed' ? MIXED_HINT : ''
+    settings.translate
+      ? ''
+      : arabicPrimer({
+          language: settings.language,
+          mixed: settings.languagePreset === 'mixed',
+          dialect: settings.arabicDialect
+        })
   )
   const used = Math.min(1, new TextEncoder().encode(prompt).length / 220)
 

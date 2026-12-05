@@ -6,11 +6,16 @@ import type {
   UsageStats
 } from '@core/types'
 import { countWords } from '@core/text'
+import { languageLabel, modelLabel } from '@core/models'
+import { arabicDialect } from '@core/arabic'
+import { QUICK_LANGUAGES, speaksArabic, spokenPatch, spokenValue } from '@core/settings'
 import Dial from '../components/Dial'
 import EntryRow from '../components/EntryRow'
 import Icon from '../components/Icon'
 import Keys from '../components/Keys'
+import Segmented from '../components/Segmented'
 import SessionPanel from '../components/SessionPanel'
+import SpeakButton from '../components/SpeakButton'
 import { useToast } from '../components/Toast'
 import { lastWeek, number, prettyKeys, timeSaved } from '../format'
 import type { Page } from '../App'
@@ -24,6 +29,18 @@ interface HomeViewProps {
   pad: string
   setPad: (text: string) => void
   onNavigate: (page: Page) => void
+  /** Lets Home change the spoken language without a trip to Settings. */
+  onSave?: (patch: Partial<Settings>) => Promise<string | null>
+}
+
+/** What a recording made right now would use, in a few words. */
+function setup(settings: Settings): string {
+  const parts = [settings.translate ? 'Whisper Large v3' : modelLabel(settings.model)]
+  const dialect = arabicDialect(settings.arabicDialect)
+  if (!settings.translate && speaksArabic(settings) && dialect.native)
+    parts.push(`${dialect.label} dialect`)
+  if (settings.aiCleanup) parts.push('AI clean-up')
+  return parts.join(' · ')
 }
 
 function gesture(mode: Settings['recordingMode']): string {
@@ -43,9 +60,20 @@ export default function HomeView({
   hotkeys,
   pad,
   setPad,
-  onNavigate
+  onNavigate,
+  onSave
 }: HomeViewProps): JSX.Element {
   const toast = useToast()
+  const spoken = spokenValue(settings)
+  // The four everyday choices, plus whichever other language Settings has chosen.
+  const languages = QUICK_LANGUAGES.some((option) => option.value === spoken)
+    ? QUICK_LANGUAGES
+    : [...QUICK_LANGUAGES, { value: spoken, label: languageLabel(spoken), name: languageLabel(spoken) }]
+
+  async function speakIn(value: string): Promise<void> {
+    const error = await onSave?.(spokenPatch(value))
+    if (error) toast({ message: error, tone: 'error' })
+  }
   const live = LIVE.includes(state.phase)
   const busy = BUSY.includes(state.phase)
   const correcting = state.purpose.startsWith('correction')
@@ -165,6 +193,35 @@ export default function HomeView({
         {!hotkeys.holdAvailable && settings.recordingMode !== 'toggle' && (
           <p className="stage__sub">Hold detection is unavailable here, so tap to start and stop.</p>
         )}
+        {settings.apiKey && (
+          <div className="speaking">
+            <span className="speaking__label" id="speaking-label">
+              {settings.translate ? 'Translating to English' : 'I am speaking'}
+            </span>
+            {!settings.translate && (
+              <Segmented
+                label="Language you are speaking"
+                wide
+                value={spoken}
+                disabled={live || busy || !onSave}
+                options={languages.map((option) => ({
+                  value: option.value,
+                  label: option.label,
+                  title: option.name
+                }))}
+                onChange={(value) => void speakIn(value)}
+              />
+            )}
+            <button
+              type="button"
+              className="link speaking__setup"
+              title="Change the model, dialect and clean-up in Settings"
+              onClick={() => onNavigate('settings')}
+            >
+              {setup(settings)}
+            </button>
+          </div>
+        )}
       </section>
 
       {showPanel && <SessionPanel state={state} onCopy={() => toast({ message: 'Copied' })} />}
@@ -200,6 +257,7 @@ export default function HomeView({
               >
                 Clear
               </button>
+              <SpeakButton id="pad" text={pad} label />
               <button type="button" className="button button--small" onClick={() => copy(pad)}>
                 <Icon name="copy" />
                 Copy text

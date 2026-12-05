@@ -18,7 +18,8 @@ import {
   vocabularyTerms
 } from '../core/context'
 import { findCandidates } from '../core/match'
-import { TRANSLATION_MODEL } from '../core/models'
+import { AI_MODELS, MODELS, TRANSLATION_MODEL, fallbackModel, modelLabel } from '../core/models'
+import { arabicPrimer, hasArabic, removeArabicFillers, tidyArabic } from '../core/arabic'
 import { MIN_VOICED_MS, MUTE_LEVEL, stripPhantoms } from '../core/quality'
 import type { PolishOptions, PolishResult } from '../core/polish'
 import {
@@ -55,6 +56,8 @@ export interface EngineAdapters {
   ): Promise<TranscribeResult>
   /** Optional AI clean-up. Without it, the setting has no effect. */
   polish?(text: string, options: PolishOptions): Promise<PolishResult>
+  /** Model ids the key can use, as Groq last listed them; null when unknown. */
+  available?(): string[] | null
   history(entry: TranscriptEntry): void
   copy(text: string): void
   state(state: AppState): void
@@ -85,13 +88,18 @@ interface Result {
   /** The transcript before AI clean-up, when clean-up changed it. */
   raw?: string
   language?: string
+  /** The speech model that answered, when it was not the one in Settings. */
+  model?: string
 }
 const TIMEOUT_MS = 45000
 const POLISH_TIMEOUT_MS = 8000
 const AUDIO_EXPIRY_MS = 300000
 /** A verified correction can be undone for this long; then Ctrl+Alt+Z is released. */
 const UNDO_MS = 300000
-const MIXED_HINT = 'العربية والإنجليزية. Arabic and English.'
+
+/** A provider error saying the key cannot use that model, from either client. */
+const modelUnavailable = (error: unknown): boolean =>
+  !!error && typeof error === 'object' && (error as { modelUnavailable?: unknown }).modelUnavailable === true
 
 function wait(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -408,22 +416,44 @@ export class DictationEngine {
             language: translate ? 'en' : settings.language,
             prompt: vocabularyPrompt(
               settings,
-              settings.languagePreset === 'mixed' && !translate ? MIXED_HINT : ''
+              translate
+                ? ''
+                : arabicPrimer({
+                    language: settings.language,
+                    mixed: settings.languagePreset === 'mixed',
+                    dialect: settings.arabicDialect
+                  })
             )
           }
       this.update({ language: context.language, purpose: s.purpose })
       const signal = AbortSignal.any([s.abort.signal, timeout.signal])
-      const result = await this.transcribeOnce(
-        s,
-        { bytes: new Uint8Array(s.payload.buffer), mimeType: s.payload.mimeType },
-        {
-          ...context,
-          translate,
-          apiKey: settings.apiKey,
-          model: translate ? TRANSLATION_MODEL : settings.model,
-          signal
-        }
-      )
+      const input = { bytes: new Uint8Array(s.payload.buffer), mimeType: s.payload.mimeType }
+      const request = { ...context, translate, apiKey: settings.apiKey, signal }
+      const wanted = translate ? TRANSLATION_MODEL : settings.model
+      const onKey = this.deps.available?.() ?? null
+      let model = wanted
+      let modelNote = ''
+      const standIn = (other: string): void => {
+        model = other
+        modelNote = `${modelLabel(wanted)} is not available on your key, so ${modelLabel(other)} was used. Choose a model in Settings.`
+      }
+      // Only one model can translate, so translation has no stand-in; plain
+      // dictation does. When the key's list already shows the chosen model is
+      // gone, skip the request that would fail.
+      const known = !translate && onKey && !onKey.includes(wanted) ? fallbackModel(wanted, MODELS, onKey) : null
+      if (known) standIn(known)
+      let result: TranscribeResult
+      try {
+        result = await this.transcribeOnce(s, input, { ...request, model })
+      } catch (error) {
+        const other =
+          !translate && model === wanted && modelUnavailable(error) && this.valid(s)
+            ? fallbackModel(wanted, MODELS, onKey)
+            : null
+        if (!other) throw error
+        standIn(other)
+        result = await this.transcribeOnce(s, input, { ...request, model })
+      }
       if (!this.valid(s)) return
       const heard = result.text.trim()
       // A correction is one short, deliberately spoken word, so a brief voice is
@@ -485,7 +515,7 @@ export class DictationEngine {
           throw new Error(
             'The replacement language does not match. Choose the correction language and retry.'
           )
-        await this.deliver(s, { text }, result.ms)
+        await this.deliver(s, { text, model, note: modelNote || undefined }, result.ms)
         return
       }
       const language = context.language !== 'auto' ? context.language : result.language
@@ -501,7 +531,8 @@ export class DictationEngine {
       }
       const final = await this.cleanup(s, prepared, settings, language)
       if (!this.valid(s)) return
-      await this.deliver(s, { ...final, language }, result.ms)
+      const note = [modelNote, final.note].filter(Boolean).join(' ') || undefined
+      await this.deliver(s, { ...final, note, language, model }, result.ms)
     } catch (error) {
       if (!this.valid(s)) return
       this.update({
@@ -532,9 +563,19 @@ export class DictationEngine {
     // A lone "um" is a filler only in English; in German or Portuguese it is a word.
     let value =
       settings.removeFillers && !keepEverything ? removeFillers(text, language === 'en') : text
+    if (settings.removeFillers && !keepEverything && hasArabic(value))
+      value = removeArabicFillers(value)
+    // Arabic marks and numerals first, so the person's own dictionary has the last word.
+    value = this.tidy(value, settings)
     value = applyDictionary(value, settings.dictionary)
     if (settings.formattingCommands) value = formatCommands(value)
     return value.trim()
+  }
+  private tidy(text: string, settings: Settings): string {
+    return tidyArabic(text, {
+      punctuation: settings.arabicPunctuation,
+      numerals: settings.arabicNumerals
+    })
   }
   /** Optional AI clean-up. Any failure keeps the local result and says why. */
   private async cleanup(
@@ -545,18 +586,48 @@ export class DictationEngine {
   ): Promise<{ text: string; raw?: string; note?: string }> {
     if (!settings.aiCleanup || !this.deps.polish || countWords(text) < 4) return { text }
     this.update({ message: 'Cleaning up…', hint: 'Esc cancels before insertion.' })
-    const timeout = AbortSignal.timeout(POLISH_TIMEOUT_MS)
-    try {
-      const result = await this.deps.polish(text, {
+    const polish = this.deps.polish
+    let timeout = AbortSignal.timeout(POLISH_TIMEOUT_MS)
+    const run = (model: string): Promise<PolishResult> =>
+      polish(text, {
         apiKey: settings.apiKey,
-        model: settings.aiModel,
+        model,
         language,
+        dialect: settings.arabicDialect,
         instructions: settings.aiInstructions,
         vocabulary: vocabularyTerms(settings),
         signal: AbortSignal.any([s.abort.signal, timeout])
       })
-      const polished = applyDictionary(result.text, secondPassRules(settings.dictionary))
-      return polished === text ? { text } : { text: polished, raw: text }
+    const wanted = settings.aiModel
+    const onKey = this.deps.available?.() ?? null
+    let model = wanted
+    let note: string | undefined
+    const standIn = (other: string): void => {
+      model = other
+      note = `${modelLabel(wanted)} is not available on your key, so ${modelLabel(other)} cleaned this up. Choose a clean-up model in Settings.`
+    }
+    // The chosen model left this key: use the next one rather than skip the step.
+    const known = onKey && !onKey.includes(wanted) ? fallbackModel(wanted, AI_MODELS, onKey) : null
+    if (known) standIn(known)
+    try {
+      let result: PolishResult
+      try {
+        result = await run(model)
+      } catch (error) {
+        const other =
+          model === wanted && modelUnavailable(error) && this.valid(s)
+            ? fallbackModel(wanted, AI_MODELS, onKey)
+            : null
+        if (!other) throw error
+        standIn(other)
+        timeout = AbortSignal.timeout(POLISH_TIMEOUT_MS)
+        result = await run(other)
+      }
+      const polished = applyDictionary(
+        this.tidy(result.text, settings),
+        secondPassRules(settings.dictionary)
+      )
+      return polished === text ? { text, note } : { text: polished, raw: text, note }
     } catch (error) {
       const reason = timeout.aborted
         ? 'it took too long'
@@ -703,9 +774,10 @@ export class DictationEngine {
         outcome,
         language: result.language ?? this.state.language,
         model:
-          settings.translate && !s.purpose.startsWith('correction')
+          result.model ??
+          (settings.translate && !s.purpose.startsWith('correction')
             ? TRANSLATION_MODEL
-            : settings.model,
+            : settings.model),
         purpose: s.purpose,
         ...(result.raw ? { raw: result.raw } : {})
       })

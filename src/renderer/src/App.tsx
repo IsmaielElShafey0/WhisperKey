@@ -187,6 +187,7 @@ export default function App(): JSX.Element {
             pad={pad}
             setPad={setPad}
             onNavigate={setPage}
+            onSave={save}
           />
         ) : page === 'history' ? (
           <HistoryView

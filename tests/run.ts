@@ -23,7 +23,26 @@ import {
   withSentenceSpace
 } from '../src/core/text'
 import { canonical, stripPhantoms } from '../src/core/quality'
-import { acceptPolish, polish, polishMessages } from '../src/core/polish'
+import { acceptPolish, polish, polishMessages, PolishError, reasoningOptions } from '../src/core/polish'
+import {
+  ARABIC_DIALECTS,
+  arabicDialect,
+  arabicNumerals,
+  arabicPrimer,
+  arabicPunctuation,
+  isArabic,
+  removeArabicFillers,
+  tidyArabic
+} from '../src/core/arabic'
+import {
+  AI_MODELS,
+  MODELS,
+  RETIRED_MODELS,
+  extraChatModels,
+  fallbackModel,
+  modelLabel
+} from '../src/core/models'
+import { SPEECH_LIMIT, speak, speechLanguage, speechParts, SpeechError } from '../src/core/speech'
 import { formatHistory } from '../src/core/export'
 import { highlight, matchRanges } from '../src/renderer/src/format'
 import { dayKey } from '../src/main/store'
@@ -33,12 +52,18 @@ import { migrateSettings, mergeSettings } from '../src/core/settings'
 import { DictationEngine, type EngineAdapters } from '../src/main/engine'
 import { Store } from '../src/main/store'
 import { pasteIntoTarget, pasteIntoWindow } from '../src/main/injector'
-import { checkApiKey, retryAfter, transcribe, TranscribeError } from '../src/core/transcribe'
+import {
+  checkApiKey,
+  describeFailure,
+  retryAfter,
+  transcribe,
+  TranscribeError
+} from '../src/core/transcribe'
 import { renderToStaticMarkup } from 'react-dom/server'
 import React from 'react'
 import SessionPanel from '../src/renderer/src/components/SessionPanel'
 import HomeView from '../src/renderer/src/views/HomeView'
-import SettingsView from '../src/renderer/src/views/SettingsView'
+import SettingsView, { keySummary } from '../src/renderer/src/views/SettingsView'
 import HistoryView from '../src/renderer/src/views/HistoryView'
 import DictionaryView from '../src/renderer/src/views/DictionaryView'
 import Onboarding from '../src/renderer/src/views/Onboarding'
@@ -953,7 +978,7 @@ test('AI clean-up replies are accepted only when they still read as the same wor
 test('settings from older or damaged files load with defaults instead of locking the store', () => {
   const loaded = migrateSettings({
     model: 'whisper-retired',
-    aiModel: 'gone',
+    aiModel: 'not a model id!',
     dictionary: [
       { from: 'ok', to: 'OK' },
       { from: '', to: 'bad' }
@@ -972,7 +997,7 @@ test('settings from older or damaged files load with defaults instead of locking
     migrateSettings({ hotkey: 'Control+Alt+X', correctionHotkey: 'Control+Alt+X' }).correctionHotkey,
     'Control+Alt+X'
   )
-  assert.throws(() => mergeSettings(settings(), { aiModel: 'nope' }), /clean-up model/)
+  assert.throws(() => mergeSettings(settings(), { aiModel: 'no such model!' }), /clean-up model/)
   assert.throws(() => mergeSettings(settings(), { pillPosition: 'left' as any }))
 })
 
@@ -1267,7 +1292,11 @@ test('an API key check reports success or the provider reason, and spends no aud
       assert.ok(String(url).endsWith('/models'))
       return new Response('{"data":[]}', { status: 200 })
     }
-    assert.deepEqual(await checkApiKey('gsk_good'), { ok: true, message: 'Connected to Groq.' })
+    assert.deepEqual(await checkApiKey('gsk_good'), {
+      ok: true,
+      message: 'Connected to Groq.',
+      models: []
+    })
     globalThis.fetch = async () =>
       new Response('{"error":{"message":"Invalid API Key"}}', { status: 401 })
     const bad = await checkApiKey('gsk_bad')
@@ -1485,4 +1514,433 @@ test('inserting a held result reports the attempt, so a repeat failure is visibl
   assert.deepEqual(states, ['transcribing:Inserting…', 'done:Ready to insert'])
   assert.equal(f.engine.state.pendingInsert, true)
   f.engine.shutdown()
+})
+
+// 0.4.0: models per key, Arabic handling, read-aloud -------------------------
+
+test('retired models move to their replacements and new ids from a key are accepted', () => {
+  const old = migrateSettings({
+    aiModel: 'llama-3.3-70b-versatile',
+    model: 'distil-whisper-large-v3-en'
+  } as any)
+  assert.equal(old.aiModel, 'openai/gpt-oss-120b')
+  assert.equal(old.model, 'whisper-large-v3-turbo')
+  assert.equal(migrateSettings({ aiModel: 'llama-3.1-8b-instant' } as any).aiModel, 'openai/gpt-oss-20b')
+  // A model Groq adds after this build shipped can still be chosen.
+  assert.equal(mergeSettings(settings(), { aiModel: 'meta/next-model-90b' }).aiModel, 'meta/next-model-90b')
+  assert.throws(() => mergeSettings(settings(), { aiModel: 'llama-3.3-70b-versatile' }), /clean-up model/)
+  assert.throws(() => mergeSettings(settings(), { arabicDialect: 'klingon' }), /dialect/)
+  assert.throws(() => mergeSettings(settings(), { voiceArabic: 'hannah' }), /Arabic voice/)
+  assert.equal(migrateSettings({ arabicDialect: 'nope', arabicNumerals: 'roman' } as any).arabicDialect, 'auto')
+  assert.equal(DEFAULT_SETTINGS.model, 'whisper-large-v3')
+  assert.ok(AI_MODELS.some((m) => m.id === DEFAULT_SETTINGS.aiModel))
+  for (const id of Object.keys(RETIRED_MODELS))
+    assert.ok(![...MODELS, ...AI_MODELS].some((m) => m.id === id), id)
+})
+
+test('a key lists the models it can use, and the pickers fall back by that list', async () => {
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'whisper-large-v3', active: true },
+            { id: 'openai/gpt-oss-20b' },
+            { id: 'retired-thing', active: false },
+            { id: 'meta/next-model-90b', active: true },
+            { id: 'canopylabs/orpheus-arabic-saudi', active: true },
+            { id: 'meta-llama/llama-prompt-guard-2-22m', active: true }
+          ]
+        }),
+        { status: 200 }
+      )
+    const check = await checkApiKey('gsk_good')
+    assert.deepEqual(check.models, [
+      'whisper-large-v3',
+      'openai/gpt-oss-20b',
+      'meta/next-model-90b',
+      'canopylabs/orpheus-arabic-saudi',
+      'meta-llama/llama-prompt-guard-2-22m'
+    ])
+    const ids = check.models!
+    assert.equal(fallbackModel('whisper-large-v3-turbo', MODELS, ids), 'whisper-large-v3')
+    assert.equal(fallbackModel('openai/gpt-oss-120b', AI_MODELS, ids), 'openai/gpt-oss-20b')
+    assert.equal(fallbackModel('whisper-large-v3', MODELS, ids), null)
+    // With no list to go by, the next model in order is tried.
+    assert.equal(fallbackModel('openai/gpt-oss-120b', AI_MODELS, null), 'openai/gpt-oss-20b')
+    // Voices, guards and speech models are never offered for clean-up.
+    assert.deepEqual(
+      extraChatModels(ids).map((m) => m.id),
+      ['meta/next-model-90b']
+    )
+    assert.equal(modelLabel('meta/next-model-90b'), 'Next Model 90B')
+    const summary = keySummary({ ids, checkedAt: 1 })!
+    assert.match(summary.can, /Whisper Large v3, 2 clean-up models and the Arabic voice/)
+    assert.match(summary.cannot, /Whisper Large v3 Turbo/)
+    assert.match(summary.cannot, /Orpheus English/)
+    assert.equal(keySummary({ ids: null, checkedAt: 0 }), null)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('provider replies that mean "this model is gone" are told apart from other failures', () => {
+  const gone = describeFailure(
+    400,
+    '{"error":{"message":"The model `llama-3.3-70b-versatile` has been decommissioned and is no longer supported.","code":"model_decommissioned"}}'
+  )
+  assert.equal(gone.model, true)
+  assert.equal(
+    describeFailure(404, '{"error":{"message":"The model `x` does not exist or you do not have access to it."}}').model,
+    true
+  )
+  assert.ok(!describeFailure(401, '{"error":{"message":"Invalid API Key"}}').model)
+  assert.ok(!describeFailure(429, '{"error":{"message":"Rate limit reached for model `x`"}}').model)
+  assert.ok(!describeFailure(400, '{"error":{"message":"file must be one of the supported types"}}').model)
+  const terms = describeFailure(
+    400,
+    '{"error":{"message":"The model `canopylabs/orpheus-arabic-saudi` requires terms acceptance.","code":"model_terms_required"}}'
+  )
+  assert.ok(!terms.model)
+  assert.match(terms.message, /terms/)
+})
+
+test('a speech model missing from the key is replaced once, and the person is told', async () => {
+  const f = fixture(snapshot(''), { model: 'whisper-large-v3-turbo' }, [
+    new TranscribeError('That model is not available on your Groq key.', 404, 'x', undefined, true),
+    'hello from the other model'
+  ])
+  await f.record()
+  assert.deepEqual(
+    f.requests.map((r) => r.options.model),
+    ['whisper-large-v3-turbo', 'whisper-large-v3']
+  )
+  assert.equal(f.history[0].text, 'hello from the other model')
+  assert.equal(f.history[0].model, 'whisper-large-v3')
+  assert.match(f.engine.state.hint, /Turbo is not available on your key, so Whisper Large v3 was used/)
+  assert.equal(f.engine.state.phase, 'done')
+  f.engine.shutdown()
+
+  // The key's own list decides: with nothing else on it, the failure stands.
+  const g = fixture(snapshot(''), { model: 'whisper-large-v3-turbo' }, [
+    new TranscribeError('That model is not available on your Groq key.', 404, 'x', undefined, true)
+  ])
+  g.deps.available = () => ['openai/gpt-oss-120b']
+  await g.record()
+  assert.equal(g.requests.length, 1)
+  assert.equal(g.engine.state.phase, 'error')
+  g.engine.shutdown()
+
+  // Only one model can translate, so translation has no stand-in.
+  const h = fixture(snapshot(''), { translate: true }, [
+    new TranscribeError('That model is not available on your Groq key.', 404, 'x', undefined, true)
+  ])
+  await h.record()
+  assert.equal(h.requests.length, 1)
+  assert.equal(h.engine.state.phase, 'error')
+  h.engine.shutdown()
+})
+
+test('a clean-up model missing from the key hands over to the next one', async () => {
+  const f = fixture(snapshot(''), { aiCleanup: true, aiModel: 'qwen/qwen3.8-27b' }, [
+    'please ship the build tonight'
+  ])
+  const tried: string[] = []
+  f.deps.polish = async (_text, options) => {
+    tried.push(options.model)
+    if (options.model === 'qwen/qwen3.8-27b')
+      throw new PolishError('that clean-up model is not available on your key', true)
+    return { text: 'Please ship the build tonight.', ms: 4 }
+  }
+  await f.record()
+  assert.deepEqual(tried, ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'])
+  assert.equal(f.history[0].text, 'Please ship the build tonight.')
+  assert.match(f.engine.state.hint, /Qwen 3.8 27B is not available on your key, so GPT-OSS 120B cleaned this up/)
+  f.engine.shutdown()
+
+  // When the key's list already shows the model is gone, the failing request is skipped.
+  const g = fixture(snapshot(''), { aiCleanup: true, aiModel: 'qwen/qwen3.8-27b', model: 'whisper-large-v3-turbo' }, [
+    'please ship the build tonight'
+  ])
+  const asked: string[] = []
+  g.deps.available = () => ['openai/gpt-oss-20b', 'whisper-large-v3']
+  g.deps.polish = async (_text, options) => {
+    asked.push(options.model)
+    return { text: 'Please ship the build tonight.', ms: 4 }
+  }
+  await g.record()
+  assert.deepEqual(asked, ['openai/gpt-oss-20b'])
+  assert.deepEqual(
+    g.requests.map((r) => r.options.model),
+    ['whisper-large-v3']
+  )
+  assert.equal(g.history[0].model, 'whisper-large-v3')
+  assert.match(g.engine.state.hint, /Turbo is not available on your key.*GPT-OSS 20B cleaned this up/)
+  g.engine.shutdown()
+})
+
+test('the Arabic dialect primes Whisper only when Arabic is expected', async () => {
+  const egyptian = arabicDialect('egyptian').primer
+  assert.ok(egyptian)
+  assert.equal(arabicPrimer({ language: 'ar', mixed: false, dialect: 'egyptian' }), egyptian)
+  assert.equal(arabicPrimer({ language: 'auto', mixed: false, dialect: 'egyptian' }), '')
+  assert.equal(arabicPrimer({ language: 'en', mixed: false, dialect: 'egyptian' }), '')
+  assert.equal(arabicPrimer({ language: 'ar', mixed: false, dialect: 'auto' }), '')
+  assert.equal(
+    arabicPrimer({ language: 'auto', mixed: true, dialect: 'auto' }),
+    'العربية والإنجليزية. Arabic and English.'
+  )
+  assert.equal(
+    arabicPrimer({ language: 'auto', mixed: true, dialect: 'egyptian' }),
+    egyptian + ' Arabic and English.'
+  )
+  // Every primer leaves most of the 220-byte prompt for the person's own vocabulary.
+  for (const d of ARABIC_DIALECTS) assert.ok(Buffer.byteLength(d.primer) <= 64, d.id)
+
+  const f = fixture(snapshot(''), { language: 'ar', languagePreset: 'ar', arabicDialect: 'egyptian', prompt: 'رفيق' }, [
+    'انا رايح الشغل'
+  ])
+  await f.record()
+  assert.equal(f.requests[0].options.language, 'ar')
+  assert.equal(f.requests[0].options.prompt, 'رفيق. ' + egyptian)
+  f.engine.shutdown()
+
+  const g = fixture(snapshot(''), { arabicDialect: 'egyptian' }, ['hello there'])
+  await g.record()
+  assert.equal(g.requests[0].options.prompt, '')
+  g.engine.shutdown()
+
+  const t = fixture(snapshot(''), { language: 'ar', arabicDialect: 'gulf', translate: true }, ['hello'])
+  await t.record()
+  assert.equal(t.requests[0].options.prompt, '')
+  t.engine.shutdown()
+})
+
+test('Arabic punctuation follows Arabic words and leaves English, numbers and links alone', () => {
+  assert.equal(arabicPunctuation('كيف حالك?'), 'كيف حالك؟')
+  assert.equal(arabicPunctuation('ذهبت إلى السوق, ثم عدت; وبعدها نمت.'), 'ذهبت إلى السوق، ثم عدت؛ وبعدها نمت.')
+  assert.equal(arabicPunctuation('هل تستخدم WhatsApp?'), 'هل تستخدم WhatsApp؟')
+  assert.equal(arabicPunctuation('اشتريت iPhone, MacBook وساعة'), 'اشتريت iPhone, MacBook وساعة')
+  assert.equal(arabicPunctuation('السعر 3,000 جنيه, تمام'), 'السعر 3,000 جنيه، تمام')
+  assert.equal(arabicPunctuation('افتح https://example.com/a?b=1 الآن'), 'افتح https://example.com/a?b=1 الآن')
+  assert.equal(arabicPunctuation('مرحبا ، كيف الحال ؟'), 'مرحبا، كيف الحال؟')
+  assert.equal(arabicPunctuation('Hello, how are you?'), 'Hello, how are you?')
+  assert.equal(arabicPunctuation('قال: نعم. Is it ready?'), 'قال: نعم. Is it ready?')
+})
+
+test('numerals in Arabic text can be written one way throughout', () => {
+  assert.equal(arabicNumerals('عندي ٣ كتب و۴ أقلام', 'western'), 'عندي 3 كتب و4 أقلام')
+  assert.equal(arabicNumerals('عندي 3 كتب و 25 قلم', 'arabic'), 'عندي ٣ كتب و ٢٥ قلم')
+  assert.equal(arabicNumerals('استخدم GPT4 على example.com/v2 الساعة 3:30', 'arabic'), 'استخدم GPT4 على example.com/v2 الساعة ٣:٣٠')
+  assert.equal(arabicNumerals('عندي 3 كتب', 'keep'), 'عندي 3 كتب')
+  // English text is never touched, whatever the setting.
+  assert.equal(tidyArabic('I have 3 books, right?', { punctuation: true, numerals: 'arabic' }), 'I have 3 books, right?')
+  assert.equal(tidyArabic('عندي 3 كتب, صح?', { punctuation: true, numerals: 'arabic' }), 'عندي ٣ كتب، صح؟')
+  assert.equal(tidyArabic('عندي 3 كتب, صح?', { punctuation: false, numerals: 'keep' }), 'عندي 3 كتب, صح?')
+  assert.equal(isArabic('ذهبت إلى GitHub اليوم'), true)
+  assert.equal(isArabic('I said مرحبا to him'), false)
+})
+
+test('drawn-out Arabic hesitations are removed; real words that look similar are kept', () => {
+  assert.equal(removeArabicFillers('اممم أنا رايح الشغل'), 'أنا رايح الشغل')
+  assert.equal(removeArabicFillers('كنت، اممم، عايز أقول حاجة'), 'كنت عايز أقول حاجة')
+  assert.equal(removeArabicFillers('خلصت الشغل آآآ.'), 'خلصت الشغل.')
+  assert.equal(removeArabicFillers('أمم كثيرة اتحدت'), 'أمم كثيرة اتحدت')
+  assert.equal(removeArabicFillers('آه طبعا'), 'آه طبعا')
+  assert.equal(removeArabicFillers('الأمم المتحدة'), 'الأمم المتحدة')
+  assert.equal(removeArabicFillers('اممم'), '')
+})
+
+test('dictated Arabic is tidied locally, and the dictionary still has the last word', async () => {
+  const f = fixture(
+    snapshot(''),
+    { language: 'ar', arabicNumerals: 'arabic', dictionary: [{ from: '٣', to: 'ثلاثة' }] },
+    ['اممم عندي 3 أسئلة, هل أنت جاهز?']
+  )
+  await f.record()
+  assert.equal(f.history[0].text, 'عندي ثلاثة أسئلة، هل أنت جاهز؟')
+  f.engine.shutdown()
+
+  const g = fixture(snapshot(''), { arabicPunctuation: false, removeFillers: false }, [
+    'اممم عندي 3 أسئلة, هل أنت جاهز?'
+  ])
+  await g.record()
+  assert.equal(g.history[0].text, 'اممم عندي 3 أسئلة, هل أنت جاهز?')
+  g.engine.shutdown()
+
+  // A clean-up model that answers with Latin marks is corrected too.
+  const h = fixture(snapshot(''), { aiCleanup: true, language: 'ar', arabicDialect: 'egyptian' }, [
+    'انا رايح الشغل دلوقتي وهرجع بالليل'
+  ])
+  h.deps.polish = async (_text, options) => {
+    assert.equal(options.dialect, 'egyptian')
+    return { text: 'أنا رايح الشغل دلوقتي, وهرجع بالليل.', ms: 3 }
+  }
+  await h.record()
+  assert.equal(h.history[0].text, 'أنا رايح الشغل دلوقتي، وهرجع بالليل.')
+  h.engine.shutdown()
+})
+
+test('clean-up is told to keep Arabic as spoken, and each model family to answer directly', async () => {
+  const arabic = polishMessages('انا رايح الشغل', { language: 'ar', dialect: 'egyptian' })[0].content
+  assert.match(arabic, /Never turn dialect into Modern Standard Arabic/)
+  assert.match(arabic, /The speaker uses Egyptian Arabic\./)
+  assert.match(arabic, /tashkeel/)
+  // Detected from the text itself when the language was left on auto.
+  assert.match(polishMessages('قال hello', {})[0].content, /For Arabic text/)
+  assert.doesNotMatch(polishMessages('ship it tonight', { language: 'en' })[0].content, /Arabic text/)
+  assert.deepEqual(reasoningOptions('qwen/qwen3.8-27b'), { reasoning_effort: 'none' })
+  assert.deepEqual(reasoningOptions('openai/gpt-oss-20b'), { reasoning_effort: 'low', include_reasoning: false })
+  assert.deepEqual(reasoningOptions('meta/next-model-90b'), {})
+  assert.equal(
+    acceptPolish('ship it tonight please', '<think>The user wants punctuation.</think>\nShip it tonight, please.'),
+    'Ship it tonight, please.'
+  )
+  const original = globalThis.fetch
+  globalThis.fetch = async () =>
+    new Response('{"error":{"message":"The model `qwen/qwen3.8-27b` does not exist or you do not have access to it.","code":"model_not_found"}}', { status: 404 })
+  try {
+    await assert.rejects(
+      polish('ship it tonight please', { apiKey: 'k', model: 'qwen/qwen3.8-27b' }),
+      (e: unknown) => e instanceof PolishError && e.modelUnavailable
+    )
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('long text is read in parts that break at sentence ends and never exceed the limit', () => {
+  assert.deepEqual(speechParts('  Hello   there.  '), ['Hello there.'])
+  assert.deepEqual(speechParts(''), [])
+  const long = Array.from({ length: 12 }, (_, i) => `This is sentence number ${i + 1} of the text.`).join(' ')
+  const parts = speechParts(long)
+  assert.ok(parts.length > 1)
+  for (const part of parts) {
+    assert.ok(part.length <= SPEECH_LIMIT, String(part.length))
+    assert.match(part, /\.$/)
+  }
+  assert.equal(parts.join(' '), long)
+  const unbroken = 'ا'.repeat(450)
+  assert.deepEqual(
+    speechParts(unbroken).map((p) => p.length),
+    [200, 200, 50]
+  )
+  assert.equal(speechLanguage('مرحبا بك في WhisperKey'), 'ar')
+  assert.equal(speechLanguage('Hello مرحبا there friend'), 'en')
+})
+
+test('reading aloud sends Arabic to the Arabic voice and explains its limits', async () => {
+  const original = globalThis.fetch
+  const bodies: any[] = []
+  const options = { apiKey: 'k', voiceArabic: 'noura', voiceEnglish: 'troy' }
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.ok(String(url).endsWith('/audio/speech'))
+      bodies.push(JSON.parse(String(init!.body)))
+      return new Response(new Uint8Array([82, 73, 70, 70]), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/wav' }
+      })
+    }
+    const ar = await speak('مرحبا بك', options)
+    assert.equal(ar.bytes.byteLength, 4)
+    assert.equal(ar.mimeType, 'audio/wav')
+    await speak('Hello there', options)
+    assert.deepEqual(bodies[0], {
+      model: 'canopylabs/orpheus-arabic-saudi',
+      input: 'مرحبا بك',
+      voice: 'noura',
+      response_format: 'wav'
+    })
+    assert.equal(bodies[1].model, 'canopylabs/orpheus-v1-english')
+    assert.equal(bodies[1].voice, 'troy')
+    await assert.rejects(speak('x'.repeat(201), options), /too long/)
+    await assert.rejects(speak('hi', { ...options, apiKey: '' }), /No API key/)
+    globalThis.fetch = async () => new Response('{}', { status: 429 })
+    await assert.rejects(
+      speak('Hello', options),
+      (e: unknown) => e instanceof SpeechError && /limit/.test(e.message) && /100 a day/.test(e.hint)
+    )
+    globalThis.fetch = async () =>
+      new Response('{"error":{"message":"The model does not exist or you do not have access to it."}}', { status: 404 })
+    await assert.rejects(speak('Hello', options), /Orpheus English is not available on your Groq key/)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('the new screens show the language switch, Arabic settings, models and voices', () => {
+  const s = settings({ language: 'ar', languagePreset: 'ar', arabicDialect: 'egyptian', aiCleanup: true })
+  const home = renderToStaticMarkup(
+    React.createElement(HomeView, {
+      state: INITIAL_STATE,
+      settings: s,
+      history: [{ id: 'a', text: 'مرحبا', at: Date.now(), ms: 500, seconds: 2, outcome: 'Pasted' }],
+      stats: { ...EMPTY_STATS, days: {} },
+      hotkeys: { dictation: true, correction: true, holdAvailable: true, escape: false },
+      pad: 'مرحبا',
+      setPad: () => {},
+      onNavigate: () => {},
+      onSave: async () => null
+    })
+  )
+  assert.match(home, /I am speaking/)
+  assert.match(home, /aria-pressed="true"[^>]*>العربية</)
+  assert.match(home, /Whisper Large v3 · Egyptian dialect · AI clean-up/)
+  assert.match(home, /Read aloud/)
+  assert.match(home, /Listen/)
+  const french = renderToStaticMarkup(
+    React.createElement(HomeView, {
+      state: INITIAL_STATE,
+      settings: settings({ language: 'fr' }),
+      history: [],
+      stats: { ...EMPTY_STATS, days: {} },
+      hotkeys: { dictation: true, correction: true, holdAvailable: true, escape: false },
+      pad: '',
+      setPad: () => {},
+      onNavigate: () => {}
+    })
+  )
+  assert.match(french, /aria-pressed="true"[^>]*>French</)
+  const view = renderToStaticMarkup(
+    React.createElement(SettingsView, { settings: s, onSave: async () => null, visible: true, busy: false })
+  )
+  for (const label of [
+    'Dialect',
+    'Egyptian · مصري',
+    'Arabic punctuation',
+    'Numbers in Arabic text',
+    'Whisper Large v3 Turbo',
+    'GPT-OSS 120B',
+    'GPT-OSS 20B',
+    'Qwen 3.8 27B',
+    'Best for Arabic',
+    'Arabic reading voice',
+    'English reading voice',
+    'Noura',
+    'Microphone and voice'
+  ])
+    assert.ok(view.includes(label), label)
+  assert.ok(!view.includes('Llama'), 'retired models are not offered')
+  // A dialect with the language on auto says why it is not in use.
+  const idle = renderToStaticMarkup(
+    React.createElement(SettingsView, {
+      settings: settings({ arabicDialect: 'gulf' }),
+      onSave: async () => null,
+      visible: true,
+      busy: false
+    })
+  )
+  assert.match(idle, /Not in use yet/)
+  const setup = renderToStaticMarkup(
+    React.createElement(Onboarding, {
+      settings: settings({ onboarded: false, language: 'ar', languagePreset: 'ar' }),
+      state: INITIAL_STATE,
+      onSave: async () => null
+    })
+  )
+  assert.match(setup, /Choose your language/)
+  assert.match(setup, /Which Arabic\?/)
+  assert.match(setup, /Arabic and English/)
 })

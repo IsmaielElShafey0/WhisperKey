@@ -1,7 +1,31 @@
 import { DEFAULT_SETTINGS, type DictionaryRule, type Settings } from './types'
-import { AI_MODELS, LANGUAGES, MODELS } from './models'
+import { LANGUAGES, MODEL_ID, MODELS, RETIRED_MODELS, voiceModel } from './models'
+import { ARABIC_DIALECTS } from './arabic'
 
 type Key = keyof Settings
+
+/** The four language choices worth one click: on Home, in first-run setup and in the tray. */
+export const QUICK_LANGUAGES: Array<{ value: string; label: string; name: string }> = [
+  { value: 'auto', label: 'Auto', name: 'Detect automatically' },
+  { value: 'ar', label: 'العربية', name: 'Arabic' },
+  { value: 'en', label: 'English', name: 'English' },
+  { value: 'mixed', label: 'عربي + EN', name: 'Arabic and English' }
+]
+
+/** One answer to "what will you speak?": a language code, `auto`, or `mixed`. */
+export function spokenValue(settings: Pick<Settings, 'language' | 'languagePreset'>): string {
+  return settings.languagePreset === 'mixed' ? 'mixed' : settings.language
+}
+
+export function spokenPatch(value: string): Partial<Settings> {
+  if (value === 'mixed') return { languagePreset: 'mixed', language: 'auto' }
+  return { language: value, languagePreset: value === 'ar' || value === 'en' ? value : 'auto' }
+}
+
+/** Whether the Arabic dialect is in play: it primes Whisper only when Arabic is expected. */
+export function speaksArabic(settings: Pick<Settings, 'language' | 'languagePreset'>): boolean {
+  return settings.languagePreset === 'mixed' || settings.language === 'ar'
+}
 
 /** Per-field rules. Each returns an error message, or null when the value is acceptable. */
 const RULES: Partial<Record<Key, (value: never) => string | null>> = {
@@ -14,8 +38,17 @@ const RULES: Partial<Record<Key, (value: never) => string | null>> = {
   correctionLanguage: (v: string) =>
     v === 'context' || LANGUAGES.some((l) => l.code === v) ? null : 'Choose a correction language.',
   model: (v: string) => (MODELS.some((m) => m.id === v) ? null : 'Choose a supported model.'),
+  // Any model id is accepted: a key may offer chat models newer than this build.
   aiModel: (v: string) =>
-    AI_MODELS.some((m) => m.id === v) ? null : 'Choose a supported clean-up model.',
+    MODEL_ID.test(v) && !RETIRED_MODELS[v] ? null : 'Choose a supported clean-up model.',
+  arabicDialect: (v: string) =>
+    ARABIC_DIALECTS.some((d) => d.id === v) ? null : 'Choose an Arabic dialect.',
+  arabicNumerals: (v: string) =>
+    ['keep', 'western', 'arabic'].includes(v) ? null : 'Choose a numeral style.',
+  voiceArabic: (v: string) =>
+    voiceModel('ar').voices.some((voice) => voice.id === v) ? null : 'Choose an Arabic voice.',
+  voiceEnglish: (v: string) =>
+    voiceModel('en').voices.some((voice) => voice.id === v) ? null : 'Choose an English voice.',
   holdThresholdMs: (v: number) =>
     Number.isFinite(v) && v >= 150 && v <= 800 ? null : 'Tap threshold must be 150–800 ms.',
   historyRetentionDays: (v: number) =>
@@ -87,6 +120,11 @@ export function migrateSettings(raw: Partial<Settings>): Settings {
   for (const key of Object.keys(DEFAULT_SETTINGS) as Key[]) {
     const value = source[key]
     if (value === undefined) continue
+    // A model Groq has shut down moves to its replacement rather than to the default.
+    if ((key === 'model' || key === 'aiModel') && typeof value === 'string' && RETIRED_MODELS[value]) {
+      Object.assign(next, { [key]: RETIRED_MODELS[value] })
+      continue
+    }
     if (key === 'dictionary' && Array.isArray(value)) {
       next.dictionary = (value as DictionaryRule[]).filter(validRule).slice(0, 100)
       continue

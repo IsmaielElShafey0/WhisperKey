@@ -1,14 +1,28 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { AI_MODELS, LANGUAGES, MODELS } from '@core/models'
+import {
+  AI_MODELS,
+  LANGUAGES,
+  MODELS,
+  TRANSLATION_MODEL,
+  VOICE_MODELS,
+  extraChatModels,
+  fallbackModel,
+  voiceModel
+} from '@core/models'
+import { ARABIC_DIALECTS, arabicDialect } from '@core/arabic'
+import { speaksArabic, spokenPatch, spokenValue } from '@core/settings'
 import { MicrophoneMeter } from '@core/recorder'
-import type { HotkeyStatus, Settings } from '@core/types'
+import type { HotkeyStatus, ModelAvailability, NumeralStyle, Settings } from '@core/types'
 import HotkeyField from '../components/HotkeyField'
 import Icon from '../components/Icon'
+import ModelPicker from '../components/ModelPicker'
 import Row from '../components/Row'
 import Segmented from '../components/Segmented'
+import SpeakButton from '../components/SpeakButton'
 import Toggle from '../components/Toggle'
 import { useToast } from '../components/Toast'
 import { play } from '../feedback'
+import { useModels } from '../useModels'
 
 interface SettingsViewProps {
   settings: Settings
@@ -30,7 +44,8 @@ const RETENTION: Array<[number, string]> = [
 
 const SECTIONS: Array<[string, string]> = [
   ['speech', 'Speech'],
-  ['microphone', 'Microphone'],
+  ['arabic', 'Arabic'],
+  ['audio', 'Audio'],
   ['shortcuts', 'Shortcuts'],
   ['cleanup', 'Clean-up'],
   ['corrections', 'Corrections'],
@@ -38,16 +53,10 @@ const SECTIONS: Array<[string, string]> = [
   ['system', 'System']
 ]
 
-/** One picker for what used to be a preset and a language: what will you speak? */
-function spokenValue(settings: Settings): string {
-  return settings.languagePreset === 'mixed' ? 'mixed' : settings.language
-}
-function spokenPatch(value: string): Partial<Settings> {
-  if (value === 'mixed') return { languagePreset: 'mixed', language: 'auto' }
-  return {
-    language: value,
-    languagePreset: value === 'ar' || value === 'en' ? value : 'auto'
-  }
+/** A sentence each voice can be judged by. The Arabic one carries its vowel marks, as Groq advises. */
+const SAMPLE = {
+  ar: 'مَرْحَبًا، هَذَا صَوْتِي. سَأَقْرَأُ لَكَ مَا تُمْلِيهِ.',
+  en: 'Hello, this is my voice. I will read back what you dictate.'
 }
 
 const METER_BARS = 24
@@ -74,6 +83,32 @@ function fill(value: number, min: number, max: number): CSSProperties {
   return { '--fill': `${((value - min) / (max - min)) * 100}%` } as CSSProperties
 }
 
+function list(items: string[]): string {
+  if (items.length < 2) return items.join('')
+  return items.slice(0, -1).join(', ') + ' and ' + items[items.length - 1]
+}
+
+/** What the saved key can and cannot use, in one sentence each. */
+export function keySummary(models: ModelAvailability): { can: string; cannot: string } | null {
+  const ids = models.ids
+  if (!ids) return null
+  const has = (id: string): boolean => ids.includes(id)
+  const speech = MODELS.filter((m) => has(m.id))
+  const cleanup = AI_MODELS.filter((m) => has(m.id)).length + extraChatModels(ids).length
+  const voices = VOICE_MODELS.filter((m) => has(m.id))
+  const can: string[] = []
+  if (speech.length === MODELS.length) can.push('both speech models')
+  else if (speech.length) can.push(speech[0].label)
+  if (cleanup) can.push(`${cleanup} clean-up ${cleanup === 1 ? 'model' : 'models'}`)
+  if (voices.length === VOICE_MODELS.length) can.push('the Arabic and English voices')
+  else if (voices.length) can.push(`the ${voices[0].language === 'ar' ? 'Arabic' : 'English'} voice`)
+  const missing = [...MODELS, ...AI_MODELS, ...VOICE_MODELS].filter((m) => !has(m.id))
+  return {
+    can: can.length ? `This key can use ${list(can)}.` : 'This key cannot use any model WhisperKey knows.',
+    cannot: missing.length ? `Not on this key: ${list(missing.map((m) => m.label))}.` : ''
+  }
+}
+
 export default function SettingsView({
   settings,
   onSave,
@@ -82,6 +117,7 @@ export default function SettingsView({
   hotkeys
 }: SettingsViewProps): JSX.Element {
   const toast = useToast()
+  const models = useModels()
   const [apiKey, setApiKey] = useState(settings.apiKey)
   const [revealKey, setRevealKey] = useState(false)
   const [keyStatus, setKeyStatus] = useState<{ ok: boolean; message: string } | null>(null)
@@ -97,6 +133,7 @@ export default function SettingsView({
   const [active, setActive] = useState(SECTIONS[0][0])
   const mic = useRef<MicrophoneMeter | null>(null)
   const view = useRef<HTMLElement>(null)
+  const bar = useRef<HTMLElement>(null)
 
   useEffect(() => setApiKey(settings.apiKey), [settings.apiKey])
   useEffect(() => setInstructions(settings.aiInstructions), [settings.aiInstructions])
@@ -151,6 +188,11 @@ export default function SettingsView({
       clearTimeout(end)
     }
   }, [testing])
+
+  // Keep the section being read in view in the bar, which scrolls when it is narrow.
+  useEffect(() => {
+    bar.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [active])
 
   async function testMic(): Promise<void> {
     if (testing) {
@@ -208,6 +250,11 @@ export default function SettingsView({
   }
 
   const keyChanged = apiKey.trim() !== settings.apiKey
+  const summary = settings.apiKey && !keyChanged ? keySummary(models) : null
+  const extra = extraChatModels(models.ids)
+  const spoken = spokenValue(settings)
+  const arabic = speaksArabic(settings)
+  const dialect = arabicDialect(settings.arabicDialect)
   const saveThreshold = (): void => {
     if (threshold !== settings.holdThresholdMs) void apply({ holdThresholdMs: threshold })
   }
@@ -235,7 +282,7 @@ export default function SettingsView({
 
   return (
     <main className="view" ref={view} onScroll={spy}>
-      <nav className="jump" aria-label="Settings sections">
+      <nav className="jump" aria-label="Settings sections" ref={bar}>
         {SECTIONS.map(([id, label]) => (
           <button
             type="button"
@@ -314,35 +361,51 @@ export default function SettingsView({
                 {checking ? 'Checking…' : keyChanged ? 'Save and check' : 'Check key'}
               </button>
             </div>
-            {keyStatus && (
-              <p
-                className={keyStatus.ok ? 'status-line status-line--good' : 'error-text'}
-                role="status"
-              >
-                <Icon name={keyStatus.ok ? 'check' : 'alert'} />
+            {keyStatus && !keyStatus.ok && (
+              <p className="error-text" role="status">
+                <Icon name="alert" />
                 {keyStatus.message}
+              </p>
+            )}
+            {summary ? (
+              <div className="keycheck" role="status">
+                <p className="status-line status-line--good">
+                  <Icon name="check" />
+                  Connected to Groq. {summary.can}
+                </p>
+                {summary.cannot && <p className="status-line">{summary.cannot}</p>}
+              </div>
+            ) : (
+              keyStatus?.ok && (
+                <p className="status-line status-line--good" role="status">
+                  <Icon name="check" />
+                  {keyStatus.message}
+                </p>
+              )
+            )}
+            {!summary && !keyStatus && settings.apiKey && !keyChanged && models.error && (
+              <p className="status-line" role="status">
+                <Icon name="info" />
+                The key has not been checked yet: {models.error}
               </p>
             )}
           </Row>
           <Row
+            stack
             label="Speech model"
-            htmlFor="model"
-            hint={MODELS.find((model) => model.id === settings.model)?.note}
+            hint="Groq has no Arabic-only speech model. Whisper Large v3 is its best for Arabic, and the Arabic section below tunes it to your dialect."
           >
-            <select
-              id="model"
-              className="input"
+            <ModelPicker
+              label="Speech model"
+              name="speech-model"
               value={settings.model}
-              onChange={(event) => void apply({ model: event.target.value })}
-            >
-              {MODELS.map((model) => (
-                <option key={model.id} value={model.id}>
-                  {model.label}
-                </option>
-              ))}
-            </select>
+              options={MODELS}
+              available={models.ids}
+              standIn={fallbackModel(settings.model, MODELS, models.ids)}
+              onChange={(model) => void apply({ model })}
+            />
           </Row>
-        
+
           <Row
             label="I speak"
             htmlFor="language"
@@ -351,7 +414,7 @@ export default function SettingsView({
             <select
               id="language"
               className="input"
-              value={spokenValue(settings)}
+              value={spoken}
               disabled={settings.translate}
               onChange={(event) => void apply(spokenPatch(event.target.value))}
             >
@@ -366,7 +429,11 @@ export default function SettingsView({
           </Row>
           <Row
             label="Translate to English"
-            hint="Speak any language and WhisperKey types English. Always uses Whisper Large v3."
+            hint={
+              models.ids && !models.ids.includes(TRANSLATION_MODEL)
+                ? 'Needs Whisper Large v3, which is not on your key.'
+                : 'Speak any language and WhisperKey types English. Always uses Whisper Large v3.'
+            }
           >
             <Toggle
               label="Translate to English"
@@ -376,9 +443,80 @@ export default function SettingsView({
           </Row>
         </section>
 
-        <section className="group" id="microphone" aria-labelledby="microphone-title">
-          <h2 className="group__title" id="microphone-title">
-            Microphone
+        <section className="group" id="arabic" aria-labelledby="arabic-title">
+          <h2 className="group__title" id="arabic-title">
+            Arabic <bdi className="group__native">العربية</bdi>
+          </h2>
+          <Row
+            label="Dialect"
+            htmlFor="dialect"
+            hint="Starts Whisper off with a sentence in your dialect, so everyday speech is written the way you said it instead of being turned into formal Arabic."
+          >
+            <select
+              id="dialect"
+              className="input"
+              value={settings.arabicDialect}
+              onChange={(event) => void apply({ arabicDialect: event.target.value })}
+            >
+              {ARABIC_DIALECTS.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.native ? `${option.label} · ${option.native}` : option.label}
+                </option>
+              ))}
+            </select>
+          </Row>
+          {dialect.primer && !arabic && !settings.translate && (
+            <div className="row row--sub note">
+              <Icon name="info" />
+              <span className="banner__text">
+                Not in use yet. The dialect applies when “I speak” is Arabic, or Arabic and English.
+              </span>
+              <button
+                type="button"
+                className="button button--small"
+                onClick={() => void apply(spokenPatch('ar'))}
+              >
+                Use Arabic
+              </button>
+            </div>
+          )}
+          <Row
+            label="Arabic punctuation"
+            hint={
+              <>
+                Writes <bdi>،</bdi> <bdi>؛</bdi> <bdi>؟</bdi> after Arabic words in place of the Latin
+                marks Whisper often returns. English words keep theirs.
+              </>
+            }
+          >
+            <Toggle
+              label="Arabic punctuation"
+              checked={settings.arabicPunctuation}
+              onChange={(arabicPunctuation) => void apply({ arabicPunctuation })}
+            />
+          </Row>
+          <Row label="Numbers in Arabic text" hint="English text is never changed.">
+            <Segmented<NumeralStyle>
+              label="Numbers in Arabic text"
+              value={settings.arabicNumerals}
+              options={[
+                { value: 'keep', label: 'As heard' },
+                { value: 'western', label: '123' },
+                { value: 'arabic', label: '١٢٣' }
+              ]}
+              onChange={(arabicNumerals) => void apply({ arabicNumerals })}
+            />
+          </Row>
+          <p className="group__intro">
+            Arabic hesitation sounds such as <bdi>“اممم”</bdi> are removed with the other filler words,
+            and AI clean-up is told to keep your dialect, never to add vowel marks, and to leave
+            English words in Latin letters.
+          </p>
+        </section>
+
+        <section className="group" id="audio" aria-labelledby="audio-title">
+          <h2 className="group__title" id="audio-title">
+            Microphone and voice
           </h2>
           <Row stack label="Input device" htmlFor="microphone-select">
             <select
@@ -453,6 +591,42 @@ export default function SettingsView({
               </button>
             </Row>
           )}
+          {VOICE_MODELS.map((model) => {
+            const field = model.language === 'ar' ? 'voiceArabic' : 'voiceEnglish'
+            const missing = !!models.ids && !models.ids.includes(model.id)
+            return (
+              <Row
+                key={model.id}
+                label={model.language === 'ar' ? 'Arabic reading voice' : 'English reading voice'}
+                htmlFor={field}
+                hint={
+                  missing
+                    ? `${model.label} is not on your key. Groq lists it as a preview.`
+                    : model.language === 'ar'
+                      ? 'Groq’s one Arabic-only model. The speaker button on a transcript reads it back, in a Saudi voice.'
+                      : 'Reads back everything that is not Arabic.'
+                }
+              >
+                <select
+                  id={field}
+                  className="input input--short"
+                  value={settings[field]}
+                  onChange={(event) => void apply({ [field]: event.target.value })}
+                >
+                  {voiceModel(model.language).voices.map((voice) => (
+                    <option key={voice.id} value={voice.id}>
+                      {voice.label}
+                    </option>
+                  ))}
+                </select>
+                <SpeakButton
+                  id={'sample-' + model.language}
+                  text={SAMPLE[model.language]}
+                  quiet={false}
+                />
+              </Row>
+            )
+          })}
         </section>
 
         <section className="group" id="shortcuts" aria-labelledby="shortcuts-title">
@@ -531,7 +705,11 @@ export default function SettingsView({
           </h2>
           <Row
             label="Remove filler words"
-            hint="Drops “um” and “uh” before anything is pasted."
+            hint={
+              <>
+                Drops “um”, “uh” and <bdi>“اممم”</bdi> before anything is pasted.
+              </>
+            }
           >
             <Toggle
               label="Remove filler words"
@@ -580,24 +758,17 @@ export default function SettingsView({
           </Row>
           {settings.aiCleanup && (
             <>
-              <Row
-                sub
-                label="Clean-up model"
-                htmlFor="ai-model"
-                hint={AI_MODELS.find((model) => model.id === settings.aiModel)?.note}
-              >
-                <select
-                  id="ai-model"
-                  className="input"
+              <Row sub stack label="Clean-up model">
+                <ModelPicker
+                  label="Clean-up model"
+                  name="cleanup-model"
                   value={settings.aiModel}
-                  onChange={(event) => void apply({ aiModel: event.target.value })}
-                >
-                  {AI_MODELS.map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.label}
-                    </option>
-                  ))}
-                </select>
+                  options={AI_MODELS}
+                  extra={extra}
+                  available={models.ids}
+                  standIn={fallbackModel(settings.aiModel, AI_MODELS, models.ids)}
+                  onChange={(aiModel) => void apply({ aiModel })}
+                />
               </Row>
               <Row
                 sub
@@ -686,8 +857,8 @@ export default function SettingsView({
           </h2>
           <p className="group__intro">
             Audio goes to Groq to be transcribed, with your hint words
-            {settings.aiCleanup ? '; with AI clean-up on, the transcript goes too' : ''}. History and
-            statistics never leave this computer.
+            {settings.aiCleanup ? '; with AI clean-up on, the transcript goes too' : ''}. Text you ask
+            to hear is sent to Groq to be read. History and statistics never leave this computer.
           </p>
           <Row label="Paste into the active app" hint="Off copies the result instead of typing it.">
             <Toggle
